@@ -35,6 +35,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
@@ -44,13 +45,19 @@ from .const import HTTP_REFERER
 
 _LOGGER = logging.getLogger(__name__)
 
+_CAIYUN_HOURLY_ATTRIBUTES = (
+    "hourly_temperature",
+    "hourly_skycon",
+    "hourly_cloudrate",
+    "hourly_precipitation",
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: Any,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the weather platform from a config entry."""
     await async_add_setuper(
         hass, config_entry, Platform.WEATHER, _setuper(async_add_entities)
     )
@@ -62,7 +69,6 @@ async def async_setup_platform(
     async_add_entities: AddEntitiesCallback,
     discovery_info: dict[str, Any] | None = None,
 ) -> None:
-    """Set up the weather platform from YAML."""
     await async_add_setuper(
         hass,
         config or discovery_info or {},
@@ -72,8 +78,6 @@ async def async_setup_platform(
 
 
 def _setuper(add_entities: AddEntitiesCallback) -> Any:
-    """Return the setuper of this platform."""
-
     def setup(client: TianqiClient) -> None:
         entity = client.entities.get(Platform.WEATHER) or WeatherEntity(client)
         if not entity.added:
@@ -83,7 +87,6 @@ def _setuper(add_entities: AddEntitiesCallback) -> Any:
 
 
 def _as_float(value: Any, unit: str = "") -> float | None:
-    """Return a float from a raw value which may carry a unit suffix."""
     try:
         return float(f"{value}".strip().replace(unit, ""))
     except (TypeError, ValueError):
@@ -91,8 +94,6 @@ def _as_float(value: Any, unit: str = "") -> float | None:
 
 
 class TianqiForecast(Forecast, total=False):
-    """Forecast with the extra attribute used by the caiyun card."""
-
     skycon: str
 
 
@@ -100,11 +101,15 @@ class WeatherEntity(BaseEntity):
     """Weather entity of a tianqi station."""
 
     _attr_should_poll = False
+    # Keep forecasts and indexes live without exceeding the recorder size limit.
+    _unrecorded_attributes = frozenset(
+        {"forecast", "indexes", "indexes_short", *_CAIYUN_HOURLY_ATTRIBUTES}
+    )
 
     added = False
+    feed = "summary"
 
     def __init__(self, client: TianqiClient) -> None:
-        """Initialize the weather entity."""
         self.client = client
         self.hass = client.hass
         self.entity_id = f"{Platform.WEATHER}.{slugify(client.station_code)}"
@@ -122,15 +127,18 @@ class WeatherEntity(BaseEntity):
         self._attr_native_precipitation_unit = UnitOfLength.MILLIMETERS
         self.support_caiyun = client.config.get("caiyun")
 
+    @property
+    def available(self) -> bool:
+        """Return False when the summary feed has failed or gone stale."""
+        return super().available and self.client.is_feed_available(self.feed)
+
     async def async_added_to_hass(self) -> None:
-        """Run when the entity has been added to Home Assistant."""
         await super().async_added_to_hass()
         self.added = True
         self.client.entities[Platform.WEATHER] = self
         await self.async_update_from_client()
 
     async def async_update_from_client(self) -> None:
-        """Refresh the entity from the data of the client."""
         data = self.client.data
         data_zs = data.get("dataZS") or {}
         data_sk = data.get("dataSK") or {}
@@ -203,11 +211,13 @@ class WeatherEntity(BaseEntity):
         self.async_write_ha_state()
 
     async def async_forecast_daily(self) -> list[Forecast] | None:
-        """Return the daily forecast in native units."""
         now = dt_util.now()
         forecasts: list[Forecast] = []
         if "dailies" not in self.client.data:
-            await self.client.async_update_dailies()
+            try:
+                await self.client.async_update_dailies()
+            except UpdateFailed:
+                return forecasts
         for item in self.client.data.get("dailies") or []:
             code = f"d{item.get('fa')}"
             if code not in ConditionCodes.__members__:
@@ -253,19 +263,15 @@ class WeatherEntity(BaseEntity):
         return forecasts
 
     async def async_forecast_hourly(self) -> list[Forecast] | None:
-        """Return the hourly forecast in native units."""
-        if self.support_caiyun:
-            for key in (
-                "hourly_temperature",
-                "hourly_skycon",
-                "hourly_cloudrate",
-                "hourly_precipitation",
-            ):
-                self._attr_extra_state_attributes.setdefault(key, [])
-
         forecasts: list[Forecast] = []
         if "hourlies" not in self.client.data:
-            await self.client.async_update_hourlies()
+            try:
+                await self.client.async_update_hourlies()
+            except UpdateFailed:
+                pass
+        if self.support_caiyun:
+            for key in _CAIYUN_HOURLY_ATTRIBUTES:
+                self._attr_extra_state_attributes[key] = []
         for item in self.client.data.get("hourlies") or []:
             if len(forecasts) > 48:
                 break
@@ -325,11 +331,6 @@ class WeatherEntity(BaseEntity):
 
 
 class ConditionCodes(Enum):
-    """Weather condition codes of the upstream data source.
-
-    Value layout: (state, skycon, precipitation in mm/h, cloud coverage, name).
-    """
-
     d00 = (ATTR_CONDITION_SUNNY, "CLEAR_DAY", 0, 10, "晴")
     d01 = (ATTR_CONDITION_PARTLYCLOUDY, "PARTLY_CLOUDY_DAY", 0, 50, "多云")
     d02 = (ATTR_CONDITION_CLOUDY, "CLOUDY", 0, 80, "阴")

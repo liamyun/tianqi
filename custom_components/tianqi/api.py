@@ -23,27 +23,22 @@ _LOGGER = logging.getLogger(__name__)
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
-HTTP_TIMEOUT = aiohttp.ClientTimeout(total=60, connect=30)
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=15)
 RETRY_ON_STATUS = {500, 502, 503, 504}
-DNS_ERRORS: tuple[type[BaseException], ...] = tuple(
-    filter(None, (getattr(aiohttp, "ClientConnectorDNSError", None),))
-)
+INSECURE_TLS_NODES = {"mpf"}  # mpf.weather.com.cn cert expired 2026-09-28
 
 
 def aiohttp_retry(
-    max_retries: int = 10,
-    backoff_factor: float = 2.0,
+    max_retries: int = 2,
+    backoff_factor: float = 1.0,
     retry_on_status: set[int] | None = None,
     exceptions: tuple[type[BaseException], ...] = (aiohttp.ClientError, TimeoutError),
 ) -> Callable[
     [Callable[_P, Coroutine[Any, Any, _R]]], Callable[_P, Coroutine[Any, Any, _R]]
 ]:
-    """Retry an aiohttp request with exponential backoff on transient errors.
+    """Retry an aiohttp request with short backoff on transient errors.
 
-    :param max_retries: Retries in addition to the first attempt.
-    :param backoff_factor: Base delay in seconds, doubled after each attempt.
-    :param retry_on_status: HTTP statuses worth retrying, defaults to 5xx.
-    :param exceptions: Exceptions that may be retried.
+    Does not retry 4xx responses (such as 403/429) to avoid worsening IP bans.
     """
     statuses = RETRY_ON_STATUS if retry_on_status is None else retry_on_status
 
@@ -57,19 +52,22 @@ def aiohttp_retry(
                 try:
                     return await func(*args, **kwargs)
                 except exceptions as exc:
-                    _LOGGER.warning(
-                        "Error while fetching data from %s: %s",
-                        func.__name__,
-                        exc,
-                        exc_info=True,
-                    )
                     last_exception = exc
-                    if attempt == max_retries:
-                        break
-                    retryable = bool(DNS_ERRORS) and isinstance(exc, DNS_ERRORS)
+                    retryable = isinstance(
+                        exc, (aiohttp.ClientConnectionError, TimeoutError)
+                    )
                     if isinstance(exc, aiohttp.ClientResponseError):
                         retryable = exc.status in statuses
-                    if not retryable:
+                    will_retry = retryable and attempt < max_retries
+                    _LOGGER.warning(
+                        "Error while fetching data from %s (attempt %d/%d%s): %s",
+                        func.__name__,
+                        attempt + 1,
+                        max_retries + 1,
+                        ", retrying" if will_retry else "",
+                        exc,
+                    )
+                    if not will_retry:
                         break
                     await asyncio.sleep(backoff_factor * (2**attempt))
             if last_exception is not None:
@@ -89,27 +87,22 @@ class StationInfo:
 
     @property
     def area_id(self) -> str | None:
-        """Return the area id, e.g. 101110101."""
         return self.data.get("areaid")
 
     @property
     def area_name(self) -> str | None:
-        """Return the localized area name."""
         return self.data.get("namecn")
 
     @property
     def area_code(self) -> str | None:
-        """Return the transliterated area name, e.g. xian."""
         return self.data.get("nameen")
 
     @property
     def latitude(self) -> float | None:
-        """Return the latitude."""
         return self.data.get("lat")
 
     @property
     def longitude(self) -> float | None:
-        """Return the longitude."""
         return self.data.get("lng")
 
 
@@ -117,13 +110,12 @@ class TianqiApi:
     """Thin HTTP client for the endpoints used by this integration."""
 
     def __init__(self, hass: HomeAssistant, domain: str | None) -> None:
-        """Initialize the API client."""
         self.hass = hass
         self.domain = domain
-        self._session = async_get_clientsession(hass, verify_ssl=False)
+        self._session = async_get_clientsession(hass, verify_ssl=True)
+        self._insecure_session = async_get_clientsession(hass, verify_ssl=False)
 
     def async_url(self, path: str, node: str = "d1", with_time: bool = True) -> str:
-        """Build a request URL for the given node and path."""
         if not self.domain:
             raise IntegrationError("Domain cannot be empty")
         url = f"https://{node}.{self.domain}/{path.lstrip('/')}"
@@ -133,7 +125,6 @@ class TianqiApi:
         return url
 
     def web_url(self, path: str, node: str = "m") -> str:
-        """Build a human readable (web page) URL."""
         return self.async_url(path, node, with_time=False)
 
     @aiohttp_retry()
@@ -144,16 +135,28 @@ class TianqiApi:
         params: Mapping[str, Any] | None = None,
         with_time: bool = True,
     ) -> tuple[int, str]:
-        """Fetch a page and return its status and text."""
+        """Fetch a page and return its status and text, raising on HTTP >= 400."""
         url = self.async_url(path, node, with_time)
-        response = await self._session.get(
+        session = (
+            self._insecure_session if node in INSECURE_TLS_NODES else self._session
+        )
+        async with session.get(
             url,
             params=params,
             headers=HTTP_HEADERS,
             allow_redirects=False,
             timeout=HTTP_TIMEOUT,
-        )
-        return response.status, await response.text()
+        ) as response:
+            text = await response.text()
+            if response.status >= 400:
+                raise aiohttp.ClientResponseError(
+                    response.request_info,
+                    response.history,
+                    status=response.status,
+                    message=f"HTTP {response.status}",
+                    headers=response.headers,
+                )
+            return response.status, text
 
     async def async_get_station(
         self,
@@ -161,7 +164,6 @@ class TianqiApi:
         lat: float | None = None,
         lng: float | None = None,
     ) -> StationInfo:
-        """Return station information for an area id or coordinates."""
         params: dict[str, Any] = {"method": "stationinfo"}
         if area_id and area_id != "auto":
             params["areaid"] = area_id
@@ -191,7 +193,6 @@ class TianqiApi:
         return StationInfo({**(payload.get("location") or {}), **station})
 
     async def async_search_areas(self, name: str) -> dict[str, str]:
-        """Search areas by name, returning {area_id: display name}."""
         params = {"cityname": name}
         _, text = await self.async_fetch("search", "toy1", params=params)
         areas: dict[str, str] = {}

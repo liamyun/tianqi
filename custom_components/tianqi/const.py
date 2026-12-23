@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-
 from homeassistant.const import Platform
 
 DOMAIN = "tianqi"
@@ -14,20 +12,30 @@ PLATFORMS: list[Platform] = [
     Platform.WEATHER,
 ]
 
-HTTP_REFERER = base64.b64decode("aHR0cHM6Ly9tLndlYXRoZXIuY29tLmNuLw==").decode()
+HTTP_REFERER = "https://www.weather.com.cn/"
 USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_1) AppleWebKit/537.36"
-    " (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0)"
+    " Gecko/20100101 Firefox/133.0"
 )
 HTTP_HEADERS = {
     "Referer": HTTP_REFERER,
     "User-Agent": USER_AGENT,
+    "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
 }
 
-# Coordinator refresh intervals.
-INTERVAL_ALARMS = 5  # minutes
-INTERVAL_SUMMARY = 60  # seconds
+# Coordinator refresh intervals (lowered to avoid CDN anti-bot / IP bans).
+INTERVAL_ALARMS = 15  # minutes
+INTERVAL_SUMMARY = 900  # seconds (15 minutes)
 INTERVAL_DAILIES = 60  # minutes
-INTERVAL_OBSERVE = 30  # minutes
-INTERVAL_HOURLIES = 30  # minutes
-INTERVAL_MINUTELY = 5  # minutes
+INTERVAL_OBSERVE = 60  # minutes
+INTERVAL_HOURLIES = 60  # minutes
+INTERVAL_MINUTELY = 10  # minutes
+
+# Feed availability thresholds.
+MAX_CONSECUTIVE_FAILURES = 2
+FEED_STALE_SECONDS = {
+    "summary": 45 * 60,
+    "alarms": 60 * 60,
+    "minutely": 35 * 60,
+}

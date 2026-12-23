@@ -4,9 +4,9 @@
   "codeowners": ["@al-one"],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/hasscc/tianqi",
+  "documentation": "https://github.com/liamyun/tianqi",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/hasscc/tianqi/issues",
+  "issue_tracker": "https://github.com/liamyun/tianqi/issues",
   "requirements": [],
-  "version": "0.0.0"
+  "version": "0.1.0"
 }

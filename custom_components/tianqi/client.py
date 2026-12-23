@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -20,17 +22,19 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import StationInfo, TianqiApi
 from .const import (
     DOMAIN,
+    FEED_STALE_SECONDS,
     INTERVAL_ALARMS,
     INTERVAL_DAILIES,
     INTERVAL_HOURLIES,
     INTERVAL_MINUTELY,
     INTERVAL_OBSERVE,
     INTERVAL_SUMMARY,
+    MAX_CONSECUTIVE_FAILURES,
 )
 from .converters.base import (
     MICROGRAMS_PER_CUBIC_METER,
@@ -54,12 +58,15 @@ RE_DAILIES = re.compile(r"fc\s*=\s*({.*})", re.DOTALL)
 RE_HOURLIES = re.compile(r"fc180\s*=\s*({.*})", re.DOTALL)
 RE_OBSERVE = re.compile(r"observe24h_data\s*=\s*({.*?})\s*;", re.DOTALL)
 OBSERVE_TIME_FORMAT = "%Y%m%d%H%M"
-# `od0` is "YYYYMMDDHHMM", but some stations started to append the seconds.
 OBSERVE_TIME_FORMATS = (OBSERVE_TIME_FORMAT, "%Y%m%d%H%M%S")
+
+_ATTR_FEEDS = {
+    "forecast_minutely": "minutely",
+    "warning": "alarms",
+}
 
 
 def _parse_datetime(value: Any, formats: tuple[str, ...]) -> datetime | None:
-    """Parse a value with the first of the given formats that matches."""
     text = f"{value}".strip()
     for time_format in formats:
         try:
@@ -70,12 +77,6 @@ def _parse_datetime(value: Any, formats: tuple[str, ...]) -> datetime | None:
 
 
 def _parse_observe_time(value: Any) -> datetime | None:
-    """Parse the observation time of the last 24 hours data set.
-
-    `od0` is "YYYYMMDDHHMM", some stations append the seconds. Anything else
-    falls back to the leading 12 characters, so a malformed suffix does not
-    discard the whole data set.
-    """
     text = f"{value}".strip()
     parsed = _parse_datetime(text, OBSERVE_TIME_FORMATS)
     if parsed is None:
@@ -87,7 +88,6 @@ class TianqiClient:
     """Keep the shared state for a single config entry (or YAML config)."""
 
     def __init__(self, hass: HomeAssistant, config: Mapping[str, Any]) -> None:
-        """Initialize the client."""
         self.hass = hass
         self.config = dict(config)
         self.entry_id = self.config.get("entry_id") or "yaml"
@@ -98,6 +98,9 @@ class TianqiClient:
         self.setups: dict[str, Callable[..., Any]] = {}
         self.entities: dict[str, XEntity] = {}
         self.converters: dict[str, Converter] = {}
+        self._feed_last_ok: dict[str, float] = {}
+        self._feed_failures: dict[str, int] = {}
+        self._latest_payload: dict[str, Any] = {}
         self.coordinators = [
             DataUpdateCoordinator(
                 hass,
@@ -210,11 +213,52 @@ class TianqiClient:
             ),
         )
 
+    @staticmethod
+    def feed_for_attr(attr: str) -> str:
+        return _ATTR_FEEDS.get(attr, "summary")
+
+    def is_feed_available(self, feed: str) -> bool:
+        """Return True if the feed has succeeded recently without repeated failures."""
+        last_ok = self._feed_last_ok.get(feed)
+        if last_ok is None:
+            return False
+        if self._feed_failures.get(feed, 0) >= MAX_CONSECUTIVE_FAILURES:
+            return False
+        stale_after = FEED_STALE_SECONDS.get(feed)
+        if stale_after is not None and (time.monotonic() - last_ok) > stale_after:
+            return False
+        return True
+
+    def _notify_feed_entities(self, feed: str) -> None:
+        for entity in self.entities.values():
+            if not getattr(entity, "added", False):
+                continue
+            if getattr(entity, "feed", None) == feed:
+                entity.async_write_ha_state()
+
+    def _mark_feed_ok(self, feed: str) -> bool:
+        was_unavailable = not self.is_feed_available(feed)
+        self._feed_last_ok[feed] = time.monotonic()
+        self._feed_failures[feed] = 0
+        return was_unavailable
+
+    def _mark_feed_failed(self, feed: str, reason: str) -> UpdateFailed:
+        failures = self._feed_failures.get(feed, 0) + 1
+        self._feed_failures[feed] = failures
+        _LOGGER.warning(
+            "Tianqi feed '%s' update failed (consecutive=%d, available=%s): %s",
+            feed,
+            failures,
+            self.is_feed_available(feed),
+            reason,
+        )
+        self._notify_feed_entities(feed)
+        return UpdateFailed(f"tianqi {feed} failed: {reason}")
+
     @classmethod
     async def async_get(
         cls, hass: HomeAssistant, entry: ConfigEntry | Mapping[str, Any]
     ) -> TianqiClient:
-        """Return the client of a config entry (or of the YAML config)."""
         hass.data.setdefault(DOMAIN, {})
         clients: dict[str, TianqiClient] = hass.data[DOMAIN].setdefault("clients", {})
         if isinstance(entry, ConfigEntry):
@@ -241,7 +285,7 @@ class TianqiClient:
         return client
 
     async def async_init(self) -> None:
-        """Fetch the initial data and start the coordinators."""
+        """Fetch initial data concurrently and tolerate transient failures."""
         if not self.station:
             self.station = await self.api.async_get_station()
 
@@ -254,36 +298,41 @@ class TianqiClient:
             self._remove_listeners.append(
                 coordinator.async_add_listener(_handle_coordinator_update)
             )
-            try:
-                if self.entry is not None:
-                    await coordinator.async_config_entry_first_refresh()
-                else:
-                    await coordinator.async_refresh()
-            except Exception:  # noqa: BLE001 - a missing minutely forecast is fine
-                if coordinator.name != "minutely":
-                    raise
-                _LOGGER.warning(
-                    "Unable to fetch minutely forecast; continuing setup without it",
-                    exc_info=True,
-                )
+
+        await asyncio.gather(
+            *(
+                self._async_first_refresh(coordinator)
+                for coordinator in self.coordinators
+            ),
+            return_exceptions=True,
+        )
+
+    async def _async_first_refresh(self, coordinator: DataUpdateCoordinator) -> None:
+        try:
+            if self.entry is not None:
+                await coordinator.async_config_entry_first_refresh()
+            else:
+                await coordinator.async_refresh()
+        except Exception as exc:  # noqa: BLE001 - one failed endpoint must not block setup
+            _LOGGER.warning(
+                "Initial refresh of %s failed; entities stay unavailable until next retry: %s",
+                coordinator.name,
+                exc,
+            )
 
     async def async_unload(self, *args: Any) -> None:
-        """Stop listening to the coordinators."""
         while self._remove_listeners:
             self._remove_listeners.pop()()
         self._remove_listeners = []
 
     def add_converter(self, converter: Converter) -> None:
-        """Register a converter."""
         self.converters[converter.attr] = converter
 
     def add_converters(self, *converters: Converter) -> None:
-        """Register multiple converters."""
         for converter in converters:
             self.add_converter(converter)
 
     def subscribe_attrs(self, converter: Converter) -> set[str]:
-        """Return the payload attributes the given converter subscribes to."""
         attrs = {converter.attr}
         if converter.childs:
             attrs |= set(converter.childs)
@@ -295,7 +344,6 @@ class TianqiClient:
         return attrs
 
     def decode(self, data: Mapping[str, Any]) -> dict[str, Any]:
-        """Decode a raw payload for Home Assistant."""
         payload: dict[str, Any] = {}
         for converter in self.converters.values():
             prop = converter.prop or converter.attr
@@ -309,9 +357,9 @@ class TianqiClient:
         return payload
 
     def push_state(self, value: dict[str, Any]) -> None:
-        """Push new states to the entities."""
         if not value:
             return
+        self._latest_payload.update(value)
         attrs = value.keys()
         for entity in self.entities.values():
             if not hasattr(entity, "subscribed_attrs"):
@@ -323,7 +371,6 @@ class TianqiClient:
                 entity.async_write_ha_state()
 
     async def setup_entities(self, only_domain: str | None = None) -> None:
-        """Create the entities of the given (or of every) platform."""
         if not self.converters:
             _LOGGER.warning("Has none converters: %s", [type(self), self.config])
         for converter in self.converters.values():
@@ -334,7 +381,6 @@ class TianqiClient:
             await self.setup_entity(converter)
 
     async def setup_entity(self, converter: Converter) -> None:
-        """Hand a converter over to its platform."""
         handler = self.setups.get(converter.domain)
         if handler:
             handler(self, converter)
@@ -344,20 +390,17 @@ class TianqiClient:
             )
 
     async def async_update_entities(self) -> None:
-        """Ask every entity to refresh from the current data."""
         for entity in self.entities.values():
             if not hasattr(entity, "async_update_from_client"):
                 continue
             await entity.async_update_from_client()
 
     async def async_update_summary_and_entities(self) -> dict[str, Any]:
-        """Refresh the current weather and the entities using it."""
         await self.async_update_summary()
         await self.async_update_entities()
         return self.data
 
     async def async_fetch(self, path: str, node: str = "d1") -> tuple[int, str]:
-        """Fetch a page from the configured domain."""
         return await self.api.async_fetch(path, node)
 
     async def async_get_station(
@@ -366,116 +409,177 @@ class TianqiClient:
         lat: float | None = None,
         lng: float | None = None,
     ) -> StationInfo:
-        """Return the station information as a service response."""
         station = await self.api.async_get_station(area_id=area_id, lat=lat, lng=lng)
         return station.data
 
     def web_url(self, path: str, node: str = "m") -> str:
-        """Return a human readable web page URL."""
         return self.api.web_url(path, node)
 
     async def async_update_summary(self, **kwargs: Any) -> dict[str, Any]:
-        """Refresh the current weather."""
         area_id = kwargs.get("area_id") or self.area_id
-        status, text = await self.async_fetch(f"weather_index/{area_id}.html")
+        try:
+            status, text = await self.async_fetch(f"weather_index/{area_id}.html")
+        except Exception as exc:
+            raise self._mark_feed_failed("summary", str(exc)) from exc
+
         if status != 200:
             self.data["summary_text"] = text
-        else:
-            self.data.pop("summary_text", None)
+            raise self._mark_feed_failed("summary", f"HTTP {status}")
+        self.data.pop("summary_text", None)
 
-        if match := RE_DATA_SK.search(text):
-            self.data["dataSK"] = json.loads(match.group(1)) or {}
-            self.push_state(self.decode(self.data["dataSK"]))
+        if not (match := RE_DATA_SK.search(text)):
+            raise self._mark_feed_failed(
+                "summary", "missing dataSK in response (possible WAF or block page)"
+            )
+        try:
+            data_sk = json.loads(match.group(1)) or {}
+        except ValueError as exc:
+            raise self._mark_feed_failed("summary", f"invalid dataSK JSON: {exc}") from exc
+        if not data_sk:
+            raise self._mark_feed_failed("summary", "empty dataSK payload")
 
-        if match := RE_DATA_ZS.search(text):
-            self.data["dataZS"] = (json.loads(match.group(1)) or {}).get("zs") or {}
+        self.data["dataSK"] = data_sk
+        if match_zs := RE_DATA_ZS.search(text):
+            try:
+                self.data["dataZS"] = (json.loads(match_zs.group(1)) or {}).get("zs") or {}
+            except ValueError as exc:
+                _LOGGER.warning("Invalid dataZS JSON for %s: %s", area_id, exc)
 
+        recovered = self._mark_feed_ok("summary")
+        self.push_state(self.decode(data_sk))
+        if recovered:
+            self._notify_feed_entities("summary")
         return self.data
 
     async def async_update_alarms(self, **kwargs: Any) -> dict[str, Any]:
-        """Refresh the weather alarms."""
         area_id = kwargs.get("area_id") or self.area_id
-        status, text = await self.async_fetch(f"dingzhi/{area_id}.html")
+        try:
+            status, text = await self.async_fetch(f"dingzhi/{area_id}.html")
+        except Exception as exc:
+            raise self._mark_feed_failed("alarms", str(exc)) from exc
+
         if status != 200:
             self.data["alarms_text"] = text
-        else:
-            self.data.pop("alarms_text", None)
+            raise self._mark_feed_failed("alarms", f"HTTP {status}")
+        self.data.pop("alarms_text", None)
 
-        if match := RE_ALARMS.search(text):
+        if not (match := RE_ALARMS.search(text)):
+            raise self._mark_feed_failed(
+                "alarms", "missing alarmDZ in response (possible WAF or block page)"
+            )
+        try:
             self.data["alarms"] = (json.loads(match.group(1)) or {}).get("w") or []
-            self.push_state(self.decode(self.data))
+        except ValueError as exc:
+            raise self._mark_feed_failed("alarms", f"invalid alarmDZ JSON: {exc}") from exc
 
+        recovered = self._mark_feed_ok("alarms")
+        self.push_state(self.decode(self.data))
+        if recovered:
+            self._notify_feed_entities("alarms")
         return self.data
 
     async def async_update_dailies(self, **kwargs: Any) -> dict[str, Any]:
-        """Refresh the daily forecast."""
         area_id = kwargs.get("area_id") or self.area_id
-        status, text = await self.async_fetch(f"weixinfc/{area_id}.html")
+        try:
+            status, text = await self.async_fetch(f"weixinfc/{area_id}.html")
+        except Exception as exc:
+            raise self._mark_feed_failed("dailies", str(exc)) from exc
+
         if status != 200:
             self.data["dailies_text"] = text
-        else:
-            self.data.pop("dailies_text", None)
+            raise self._mark_feed_failed("dailies", f"HTTP {status}")
+        self.data.pop("dailies_text", None)
 
-        if match := RE_DAILIES.search(text):
+        if not (match := RE_DAILIES.search(text)):
+            raise self._mark_feed_failed("dailies", "missing fc in response")
+        try:
             self.data["dailies"] = (json.loads(match.group(1)) or {}).get("f") or []
+        except ValueError as exc:
+            raise self._mark_feed_failed("dailies", f"invalid fc JSON: {exc}") from exc
 
+        self._mark_feed_ok("dailies")
         return self.data
 
     async def async_update_hourlies(self, **kwargs: Any) -> dict[str, Any]:
-        """Refresh the hourly forecast."""
         area_id = kwargs.get("area_id") or self.area_id
-        status, text = await self.async_fetch(f"wap_180h/{area_id}.html")
+        try:
+            status, text = await self.async_fetch(f"wap_180h/{area_id}.html")
+        except Exception as exc:
+            raise self._mark_feed_failed("hourlies", str(exc)) from exc
+
         if status != 200:
             self.data["hourlies_text"] = text
-        else:
-            self.data.pop("hourlies_text", None)
+            raise self._mark_feed_failed("hourlies", f"HTTP {status}")
+        self.data.pop("hourlies_text", None)
 
-        if match := RE_HOURLIES.search(text):
+        if not (match := RE_HOURLIES.search(text)):
+            raise self._mark_feed_failed("hourlies", "missing fc180 in response")
+        try:
             self.data["hourlies"] = (json.loads(match.group(1)) or {}).get("jh") or []
+        except ValueError as exc:
+            raise self._mark_feed_failed("hourlies", f"invalid fc180 JSON: {exc}") from exc
 
+        self._mark_feed_ok("hourlies")
         return self.data
 
     async def async_update_minutely(self, **kwargs: Any) -> dict[str, Any]:
-        """Refresh the minutely forecast."""
-        _, text = await self.api.async_fetch(
-            "mpf_v3/webgis/minute",
-            "mpf",
-            params={
-                "lat": self.station.latitude,
-                "lon": self.station.longitude,
-            },
-        )
-        if not text:
-            return self.data
         try:
-            self.data["minutely"] = json.loads(text) or {}
-        except ValueError:
-            _LOGGER.warning("Invalid minutely response: %s", text[:200])
-            return self.data
-        self.push_state(self.decode(self.data["minutely"]))
+            status, text = await self.api.async_fetch(
+                "mpf_v3/webgis/minute",
+                "mpf",
+                params={
+                    "lat": self.station.latitude,
+                    "lon": self.station.longitude,
+                },
+            )
+        except Exception as exc:
+            raise self._mark_feed_failed("minutely", str(exc)) from exc
+
+        if status != 200 or not text:
+            raise self._mark_feed_failed("minutely", f"HTTP {status} or empty body")
+        try:
+            minutely = json.loads(text) or {}
+        except ValueError as exc:
+            raise self._mark_feed_failed(
+                "minutely", f"invalid JSON: {text[:120]}"
+            ) from exc
+        if not minutely:
+            raise self._mark_feed_failed("minutely", "empty minutely payload")
+
+        self.data["minutely"] = minutely
+        recovered = self._mark_feed_ok("minutely")
+        self.push_state(self.decode(minutely))
+        if recovered:
+            self._notify_feed_entities("minutely")
         await self.async_update_entities()
         return self.data
 
     async def async_update_observe(self, **kwargs: Any) -> dict[str, Any]:
-        """Refresh the observed data of the last 24 hours."""
         area_id = kwargs.get("area_id") or self.area_id
-        _, text = await self.async_fetch(f"weather/{area_id}.shtml", "www")
+        try:
+            status, text = await self.async_fetch(f"weather/{area_id}.shtml", "www")
+        except Exception as exc:
+            raise self._mark_feed_failed("observe", str(exc)) from exc
+
+        if status != 200:
+            raise self._mark_feed_failed("observe", f"HTTP {status}")
 
         data: dict[str, Any] = {}
         if not (match := RE_OBSERVE.search(text)):
-            return data
+            raise self._mark_feed_failed("observe", "missing observe24h_data in response")
 
-        observed = (json.loads(match.group(1)) or {}).get("od") or {}
+        try:
+            observed = (json.loads(match.group(1)) or {}).get("od") or {}
+        except ValueError as exc:
+            raise self._mark_feed_failed("observe", f"invalid observe JSON: {exc}") from exc
+
         rows = observed.get("od2") or []
         rows.reverse()
         start = _parse_observe_time(observed.get("od0"))
         if start is None:
-            _LOGGER.warning(
-                "Unable to parse the observation time %s of %s",
-                observed.get("od0"),
-                self.api.async_url(f"weather/{area_id}.shtml", "www"),
+            raise self._mark_feed_failed(
+                "observe", f"unable to parse observation time {observed.get('od0')}"
             )
-            return data
 
         for row in rows:
             moment = start.replace(hour=int(row.get("od21", 0)))
@@ -498,11 +602,11 @@ class TianqiClient:
 
         if data:
             self.data["observe"] = data
+            self._mark_feed_ok("observe")
         return data
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return the device information of this station."""
         return DeviceInfo(
             identifiers={(DOMAIN, self.area_id)},
             name=f"{self.station_name}天气",
@@ -513,17 +617,14 @@ class TianqiClient:
 
     @property
     def domain(self) -> str | None:
-        """Return the configured domain."""
         return self.config.get(CONF_DOMAIN)
 
     @property
     def area_id(self) -> str | None:
-        """Return the area id of the station."""
         return self.station.area_id if self.station else None
 
     @property
     def station_code(self) -> str:
-        """Return the station code used in entity ids."""
         if not self.station:
             return self.hass.config.location_name
         return (
@@ -534,5 +635,4 @@ class TianqiClient:
 
     @property
     def station_name(self) -> str:
-        """Return the station name used in the device name."""
         return (self.station.area_name if self.station else None) or self.station_code
